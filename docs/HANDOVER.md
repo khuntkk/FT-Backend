@@ -12,6 +12,8 @@ Updated 7 October 2026: the API is hosted (§7).
 Updated 8 October 2026: contract 1.4.0 — a `Member` carries the login
 (`username`, `phone`, `email`), so the manager app can switch accounts
 without asking which phone someone uses.
+Updated 25 December 2026: the database is in Sydney, contract 2.0.0 is live and
+the web panel is hosted (§7, §8).
 
 ---
 
@@ -57,8 +59,8 @@ and their shapes. Neither client defines any of them.
 
 The repo was seeded from the handover kit in the Flutter repo
 (`docs/handover/`, kit 1.1.0). That kit is now history: everything in it that
-matters lives here, and this repo has moved on (migrations 0006–0009,
-contract 1.4.0).
+matters lives here, and this repo has moved on (migrations 0006–0010,
+contract 2.0.0).
 
 ### Changing something both sides see
 
@@ -161,8 +163,9 @@ role's ceiling, which equals the default except admin's settings.
 | Admin | view admin, supervisor, operator |
 | Supervisor | operator |
 
-Every endpoint checks one of the 42 actions in `0003` with
-`fn_member_can(memberId, action)`: member, user and property active → owner
+Every member endpoint checks one of the 42 actions in `0003` with
+`fn_member_can(memberId, action)` (console endpoints check the staff role):
+member, user and property active → owner
 only? → destructive? → module level. Destructive actions and every console
 action are written to `audit_log` with before and after.
 
@@ -199,14 +202,18 @@ add a `roles` table keyed by property and point `property_members` at it;
   the views and functions.
 - **Sign-in:** access token JWT HS256, 15 minutes. Refresh token opaque,
   stored hashed, **rotates on every use**; replaying a rotated one revokes
-  its whole family. Sessions last 7 days, 15 with "keep me signed in" (the
+  its whole family, except a retry within a minute whose new pair is still
+  live. Sessions last 7 days, 15 with "keep me signed in" (the
   manager app always asks for 15). A user in several properties picks one
   with `POST /v1/auth/select-property`. `must_change_password` blocks every
   route except `/v1/auth/*` and `/v1/me` with `403
   password_change_required`. Failed sign-ins are rate limited in memory: 10
-  per identifier and 50 per IP per 15 minutes, then `429 rate_limited`.
-- **Console sign-in** is `/v1/platform/auth/login`, with optional TOTP
-  (`0009`): set up, then enable; each code works once; an admin can turn it
+  per identifier and IP together and 200 per IP per 15 minutes, then `429
+  rate_limited`; an identifier failing from many addresses is only slowed.
+  Sign-in and refresh also take at most 120 requests a minute per IP.
+- **Console sign-in** is `/v1/platform/auth/login`, with TOTP, required by default
+  in production (`REQUIRE_PLATFORM_TOTP`, `0009`): set up, then enable; each
+  code works once; an admin can turn it
   off for someone who lost their phone.
 - **Live updates:** `GET /v1/events` is Server-Sent Events: `event: change`
   with `{table, ids}`, a ping every 25 s. The bus is in-process.
@@ -234,7 +241,7 @@ use it, so keep those routes stable.
 
 ---
 
-## 7. Where things stand (7 October 2026)
+## 7. Where things stand (25 December 2026)
 
 **Built:** all 105 routes of contract 2.0.0 have handlers (3 public, 7
 session, 72 member, 23 platform). 1.5.0 (18 November 2026) added editing a
@@ -243,7 +250,7 @@ name, email and role, and one's own name. 2.0.0 (19 November 2026) made every
 id a lower-case, time-ordered UUID (version 7) instead of a number: migration
 0010 converts an existing database in place (links, order, policies kept;
 every session ended), and db/check/check-uuid-migration.mjs proves it on
-linked data. `db/check` passes 107 rules plus 63 for the conversion; 345 API
+linked data. `db/check` passes 107 rules plus 63 for the conversion; 347 API
 tests and 19 contract tests, none needing a database or network. Migrations
 and views now apply in one transaction (api/src/db/migrate.ts). CI
 (`.github/workflows/ci.yml`) runs db/check, contract tests, typecheck and API
@@ -256,10 +263,10 @@ tests on pushes to main/dev.
 | **API** | `https://stitchflowapi.bytewrench.tools` (`/health` → `{"ok":true}`) |
 | **Server** | One AWS EC2 instance, `stitchflow-api`: t4g.small, Ubuntu 24.04, Elastic IP `13.237.211.26`, region **Sydney** (`ap-southeast-2`) |
 | **Containers** | `api` (the `Dockerfile` image, never exposed) and `caddy` (HTTPS on 80/443, Let's Encrypt), from `deploy/ec2/compose.yaml` |
-| **Database and photos** | Supabase, Mumbai (`ap-south-1`) — the **same project** the developer's Mac uses, so both see the same data |
+| **Database and photos** | Supabase, **Sydney** (`ap-southeast-2`) since 10 October 2026 — the **same project** the developer's Mac uses, so both see the same data. The old Mumbai project is a frozen copy. |
 | **Deploys** | What is on GitHub (`khuntkk/FT-Backend`), not a laptop: push, then on the server `~/stitchflow/deploy/ec2/deploy.sh` (pull, build, migrate, restart; a failed migration leaves the old API serving) |
 | **Daily jobs** | Inside the API (`RUN_JOBS=true`), one instance |
-| **Web admin panel** | **Not hosted.** Run it locally against this API (StitchFlow-Web `HANDOVER.md`). |
+| **Web admin panel** | Hosted on Cloudflare Workers, which passes `/v1` on to this API (StitchFlow-Web `HANDOVER.md`) |
 
 Everything to build, run and repair the server is in
 [`DEPLOY-EC2.md`](DEPLOY-EC2.md): launch, secrets, first deploy, the
@@ -269,10 +276,10 @@ rebuilt or moved by repeating that guide.
 **Temporary on purpose, to change before real users:**
 
 - **Sydney, not Mumbai.** The AWS account is on the Free plan, which allows
-  one region; for India that is Sydney. Every database round trip crosses to
-  Mumbai (~150 ms), so a request takes 1–2 s. Don't judge speed from it.
-  Moving to Mumbai needs a paid plan; then follow the guide in Mumbai and
-  terminate the Sydney server.
+  one region; for India that is Sydney. The database moved there too on 10
+  October 2026, so the server answers in about 20 ms, but the trip from India
+  adds about 0.4 s to every request. Moving to Mumbai needs a paid plan; then
+  move the server and the database together (`DEPLOY-EC2.md`).
 - **The domain** is `stitchflowapi.bytewrench.tools` (an A record to the
   Elastic IP; Caddy's Let's Encrypt certificate). It replaced
   `13-237-211-26.sslip.io` by 10 October 2026; builds made before then point
@@ -290,12 +297,13 @@ The Flutter apps' builds for sharing point at this address
 its owner exist on it, and the manager app signs in and works against it.
 
 To use the hosted API from a laptop instead of running one, point the
-clients at it: the Flutter app through Settings → Data, the web panel with
+clients at it: the Flutter app with the `--dart-define` above (it has no
+address field), the web panel with
 `API_PROXY_TARGET=https://stitchflowapi.bytewrench.tools npm run dev`.
 
 **Security:** an earlier README carried the first console admin's temporary
-password in plain text, and that version is pushed (`ea0f916` on
-`origin/dev`). Change that account's password, and rewrite the history if the
+password in plain text, and that version is pushed (`85da870`, on `origin/dev`
+and `origin/main`). Change that account's password, and rewrite the history if the
 repo is or will be shared.
 
 ### Not built yet
@@ -317,13 +325,13 @@ repo is or will be shared.
 
 | # | Decision | State |
 | --- | --- | --- |
-| 1 | Where the API runs | **Decided for now:** one EC2 container host behind Caddy (§7). Still open: Sydney → Mumbai (needs a paid AWS plan), and a real domain. The org standard names Lambda + Python; the owner chose Node and a container. |
-| 2 | Which Postgres | Supabase (Mumbai), shared by development and the hosted API. Production needs point-in-time recovery on, a tested restore, and its own project. |
+| 1 | Where the API runs | **Decided for now:** one EC2 container host behind Caddy (§7). Still open: Sydney → Mumbai (needs a paid AWS plan). The org standard names Lambda + Python; the owner chose Node and a container. |
+| 2 | Which Postgres | Supabase (Sydney), shared by development and the hosted API. Production needs point-in-time recovery on, a tested restore, and its own project. |
 | 3 | Photo storage | Supabase Storage, private bucket, signed URLs. |
 | 4 | Sign-in identifier on the floor | Phone + password now; OTP later. |
 | 5 | Custom roles | Not now (§4). |
 | 6 | Supervisor scoping | Later; needs an assignment. |
-| 7 | Console second factor | Built (TOTP). Make it required before go-live. |
+| 7 | Console second factor | Built (TOTP) and required by default in production. Confirm the server's `.env` does not turn it off. |
 | 8 | Server-side reading of report photos | Only if on-device reading proves weak on real machine screens. |
 | 9 | Plans, billing, other limits | Wait for pricing. |
 | 10 | The apps' on-device mode | Kept as a demo until the owner decides. |
