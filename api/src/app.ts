@@ -4,11 +4,12 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
+import { ROUTES } from '@stitchflow/contract';
 import type { Config } from './config.ts';
 import type { Db } from './db/db.ts';
 import { ApiError, errorBody, fromDatabase } from './http/errors.ts';
 import { EventBus } from './http/events.ts';
-import { registerRoutes } from './http/router.ts';
+import { registerRoutes, UPLOAD_ROUTE } from './http/router.ts';
 import { ajvOptions, sharedSchema } from './http/schemas.ts';
 import type { Services } from './http/types.ts';
 import { handlers } from './handlers/index.ts';
@@ -20,11 +21,12 @@ export interface AppDeps {
   db: Db;
   storage?: Storage;
   events?: EventBus;
-  /** Per-IP requests a minute on the unauthenticated POST routes (default 30). */
+  /** Per-IP requests a minute on the unauthenticated POST routes, and on photo uploads (defaults in router.ts). */
   unauthLimit?: number;
+  uploadLimit?: number;
 }
 
-export async function buildApp({ config, db, storage, events, unauthLimit }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ config, db, storage, events, unauthLimit, uploadLimit }: AppDeps): Promise<FastifyInstance> {
   const app = Fastify({
     logger: config.logLevel === 'silent' ? false : { level: config.logLevel },
     ajv: ajvOptions,
@@ -58,9 +60,6 @@ export async function buildApp({ config, db, storage, events, unauthLimit }: App
   });
 
   app.addSchema(sharedSchema);
-  // attachFieldsToBody reads the upload in preValidation, before the router
-  // opens the database transaction, so a slow upload holds no connection.
-  await app.register(multipart, { attachFieldsToBody: 'keyValues', limits: { fileSize: MAX_FILE_BYTES, files: 1 } });
   // global: false: only routes with config.rateLimit are limited (router.ts).
   await app.register(rateLimit, {
     global: false,
@@ -152,6 +151,17 @@ export async function buildApp({ config, db, storage, events, unauthLimit }: App
     });
   }
 
-  registerRoutes(app, db, services, handlers, unauthLimit);
+  const limits = { unauthenticated: unauthLimit, uploads: uploadLimit };
+  registerRoutes(app, db, services, handlers, limits, ROUTES.filter((r) => r.key !== UPLOAD_ROUTE));
+  // Only the upload route can read a form, so no other route can be made to
+  // hold a 15 MB one in memory: Fastify refuses the type before reading it.
+  // attachFieldsToBody reads the upload in preValidation, before the router
+  // opens the database transaction, so a slow upload holds no connection.
+  await app.register(async (uploads) => {
+    await uploads.register(multipart, {
+      attachFieldsToBody: 'keyValues', limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 5 },
+    });
+    registerRoutes(uploads, db, services, handlers, limits, ROUTES.filter((r) => r.key === UPLOAD_ROUTE));
+  });
   return app;
 }

@@ -157,16 +157,27 @@ describe('creating a property', () => {
     assert.deepEqual(res.body.error.details, { limit: 3, used: 3 });
   });
 
-  it('an existing user (same phone) is made owner and keeps their own password', async () => {
+  it('an existing user (same phone) is made owner, with a new password and every session ended', async () => {
     const res = await admin.post('/v1/platform/properties', newProperty({
       code: 'janki-two', name: 'Janki Two', timezone: 'Europe/London', machineLimit: 0,
     }));
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.equal(res.body.temporaryPassword, '');
+    assert.equal(res.body.temporaryPassword.length, 10);
     assert.equal(res.body.owner.userId, created.owner.userId);
     const [{ n }] = await h.sql(`select count(*)::int as n from property_members where user_id = $1`, [created.owner.userId]);
     assert.equal(n, 2);
-    assert.equal((await signIn(h, OWNER_PHONE, 'owner-pass-77')).token !== null, true);
+    await assert.rejects(signIn(h, OWNER_PHONE, 'owner-pass-77'), /wrongPassword/);
+    await refreshFails(owner);
+    const [user] = await h.sql(`select must_change_password from users where phone = $1`, [OWNER_PHONE]);
+    assert.equal(user.must_change_password, true);
+    // They choose their own again, and carry on in the unit they already had.
+    const again = await signIn(h, OWNER_PHONE, res.body.temporaryPassword);
+    assert.equal((await again.post('/v1/auth/change-password', {
+      current: res.body.temporaryPassword, next: 'owner-pass-77' })).status, 204);
+    const picked = await again.post('/v1/auth/select-property', { memberId: created.owner.id });
+    owner = new Client(h.app, picked.body.accessToken);
+    owner.refreshToken = picked.body.refreshToken;
+    assert.equal((await owner.get('/v1/machines')).status, 200);
   });
 
   it('an existing user with no password yet gets a temporary one', async () => {
@@ -427,6 +438,7 @@ describe('our console staff', () => {
     assert.equal(again.status, 400);
     assert.deepEqual(again.body.error.details.fields, { email: 'alreadyStaff' });
 
+    // Refusing that second attempt left the password they were given alone.
     newcomer = await consoleSignIn('new@stitchflow.test', res.body.temporaryPassword);
     const blocked = await newcomer.get('/v1/platform/properties');
     assert.equal(blocked.body.error.code, 'password_change_required');

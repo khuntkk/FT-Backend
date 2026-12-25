@@ -8,6 +8,7 @@ import type { Id, TotpSetup } from '@stitchflow/contract';
 import type { Tx } from '../db/db.ts';
 import { invalid, notFound } from '../http/errors.ts';
 import { matchingStep, newSecret, otpauthUrl } from '../auth/totp.ts';
+import { totpByUser } from './rateLimit.ts';
 
 interface StaffTotp {
   email: string | null;
@@ -57,7 +58,9 @@ export async function enable(tx: Tx, userId: Id, code: string): Promise<void> {
 export async function disable(tx: Tx, userId: Id, code: string): Promise<void> {
   const s = await load(tx, userId);
   if (!s.enabled) throw invalid({ totp: 'notEnabled' }, 'Two-factor sign-in is not on.');
+  totpByUser.take(userId);
   if (freshStep(s, code) === null) throw invalid({ code: 'wrongTotp' }, 'That code does not match.');
+  totpByUser.reset(userId);
   await clear(tx, userId);
 }
 

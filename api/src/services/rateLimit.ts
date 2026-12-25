@@ -1,5 +1,6 @@
-// Failed sign-ins, counted in fixed windows. In memory: right for one API
-// process. Several processes would share this through the database or Redis.
+// Failed sign-ins and wrong guesses, counted in fixed windows. In memory:
+// right for one API process. Several processes would share this through the
+// database or Redis.
 //
 //   pair        identifier + IP, 10 per 15 min, then refused (429). Keyed on
 //               the pair so a stranger cannot lock a real user out.
@@ -7,10 +8,13 @@
 //               a little longer (progressive delay, never a refusal). A high
 //               daily count is only logged.
 //   ip          200 per 15 min across all identifiers (a unit behind one NAT).
-//   totp        wrong console two-factor codes, 5 per 15 min per user.
+//   totp        wrong console two-factor codes, 5 per 15 min per user, at
+//               sign-in and when turning it off together.
+//   password    wrong current passwords when changing it, 10 per 15 min per
+//               user: a session left open or copied is not enough to guess it.
 //
-// The checks run in dispatch before a database connection is taken, so a
-// refused request costs no round trip.
+// The first three are checked in dispatch before a database connection is
+// taken, so a refused sign-in costs no round trip.
 
 import { ApiError } from '../http/errors.ts';
 
@@ -41,7 +45,7 @@ export class FailureLimiter {
   assertAllowed(key: string, now = Date.now()): void {
     const f = this.#fails.get(key);
     if (f && f.resetAt > now && f.count >= this.limit) {
-      throw new ApiError('rate_limited', 'Too many sign-in attempts.', {
+      throw new ApiError('rate_limited', 'Too many attempts. Try again later.', {
         retryAfter: Math.ceil((f.resetAt - now) / 1000),
       });
     }
@@ -61,6 +65,15 @@ export class FailureLimiter {
     return f.count;
   }
 
+  /**
+   * Refuses, or counts a try before it is checked, so tries sent all at once
+   * cannot slip past the limit together. reset() when it proves right.
+   */
+  take(key: string, now = Date.now()): void {
+    this.assertAllowed(key, now);
+    this.recordFailure(key, now);
+  }
+
   reset(key: string): void {
     this.#fails.delete(key);
   }
@@ -75,9 +88,10 @@ export const signInByIdentifier = new FailureLimiter(Infinity);
 export const signInByIdentifierDay = new FailureLimiter(100, DAY_MS);
 export const signInByIp = new FailureLimiter(200);
 export const totpByUser = new FailureLimiter(5);
+export const passwordByUser = new FailureLimiter(10);
 
 export const clearSignInLimits = () => {
-  for (const l of [signInByPair, signInByIdentifier, signInByIdentifierDay, signInByIp, totpByUser]) l.clear();
+  for (const l of [signInByPair, signInByIdentifier, signInByIdentifierDay, signInByIp, totpByUser, passwordByUser]) l.clear();
 };
 
 /** A phone starts with +, an email has an @, anything else is a username. */

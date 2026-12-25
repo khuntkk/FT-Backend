@@ -95,7 +95,16 @@ files are current, so run `npm run build -w contract` before committing.
 
 A new property is created from the console together with its owner. The
 owner creates everyone else. A temporary password is shown once and must be
-changed at first sign-in.
+changed at first sign-in. When the console makes an existing login an owner or
+console staff, that login gets a new temporary password and is signed out
+everywhere: a unit can make a login for any phone or email, so whoever made it
+may know the old one.
+
+For the same reason a unit cannot add a login that belongs to another unit
+(decided 25 December 2026). Only the console puts one login in two units, by
+making it an owner; anyone else who works at two needs a second login, with
+another phone, email or username. If a unit has taken a phone that is not
+theirs to use, a console admin frees it by changing that login's phone.
 
 ### The machine limit
 
@@ -210,7 +219,9 @@ add a `roles` table keyed by property and point `property_members` at it;
   password_change_required`. Failed sign-ins are rate limited in memory: 10
   per identifier and IP together and 200 per IP per 15 minutes, then `429
   rate_limited`; an identifier failing from many addresses is only slowed.
-  Sign-in and refresh also take at most 120 requests a minute per IP.
+  Sign-in and refresh also take at most 120 requests a minute per IP, and photo
+  uploads 30. Once signed in, a user gets 10 wrong tries at their current
+  password and 5 at a two-factor code per 15 minutes.
 - **Console sign-in** is `/v1/platform/auth/login`, with TOTP, required by default
   in production (`REQUIRE_PLATFORM_TOTP`, `0009`): set up, then enable; each
   code works once; an admin can turn it
@@ -250,7 +261,7 @@ name, email and role, and one's own name. 2.0.0 (19 November 2026) made every
 id a lower-case, time-ordered UUID (version 7) instead of a number: migration
 0010 converts an existing database in place (links, order, policies kept;
 every session ended), and db/check/check-uuid-migration.mjs proves it on
-linked data. `db/check` passes 107 rules plus 63 for the conversion; 347 API
+linked data. `db/check` passes 107 rules plus 63 for the conversion; 360 API
 tests and 19 contract tests, none needing a database or network. Migrations
 and views now apply in one transaction (api/src/db/migrate.ts). CI
 (`.github/workflows/ci.yml`) runs db/check, contract tests, typecheck and API
@@ -303,8 +314,8 @@ address field), the web panel with
 
 **Security:** an earlier README carried the first console admin's temporary
 password in plain text, and that version is pushed (`85da870`, on `origin/dev`
-and `origin/main`). Change that account's password, and rewrite the history if the
-repo is or will be shared.
+and `origin/main`). The account has since set its own password in its place
+and has two-factor on (checked on the live database, 25 December 2026).
 
 ### Not built yet
 

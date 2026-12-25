@@ -56,7 +56,7 @@ function sessionLock(pglite: PGlite) {
   };
 }
 
-export async function startHarness(opts: { storage?: Storage; corsOrigins?: string[]; unauthLimit?: number; requirePlatformTotp?: boolean } = {}): Promise<Harness> {
+export async function startHarness(opts: { storage?: Storage; corsOrigins?: string[]; unauthLimit?: number; uploadLimit?: number; requirePlatformTotp?: boolean } = {}): Promise<Harness> {
   const pglite = await PGlite.create({ extensions: { btree_gist, citext }, parsers: PARSERS });
   await pglite.exec(`set time zone 'UTC'`);
   const acquire = sessionLock(pglite);
@@ -75,6 +75,7 @@ export async function startHarness(opts: { storage?: Storage; corsOrigins?: stri
     storage: opts.storage,
     // Tests sign in far more than 30 times a minute from one address.
     unauthLimit: opts.unauthLimit ?? 100_000,
+    uploadLimit: opts.uploadLimit ?? 100_000,
     config: {
       port: 0, host: '127.0.0.1', databaseUrl: 'pglite', platformDatabaseUrl: 'pglite',
       jwtSecret: 'test-secret-test-secret-test-secret!', filesDir, supabase: null, runJobs: false, corsOrigins: opts.corsOrigins ?? [],

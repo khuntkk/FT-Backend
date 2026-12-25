@@ -1,16 +1,17 @@
 // Registers every route in the contract's table and wraps each in the same
 // steps, so no handler can forget one:
 //
-//   token → one transaction (role + app.property_id) → member, statuses,
-//   password gate → fn_member_can(route action) → idempotency → handler →
-//   audit row for destructive and console actions → commit → change notices
+//   token (missing or forged: before the body is read) → one transaction
+//   (role + app.property_id) → member, statuses, password gate →
+//   fn_member_can(route action) → idempotency → handler → audit row for
+//   destructive and console actions → commit → change notices
 //
 // fn_member_can is the authority on what a member may do; the contract's
 // refusal() only picks which 403 code explains a "no".
 
 import type { Id } from '@stitchflow/contract';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { ROUTES, refusal, type ActionKey, type RouteInfo } from '@stitchflow/contract';
+import { refusal, type ActionKey, type RouteInfo } from '@stitchflow/contract';
 import { verifyAccessToken, type AccessClaims } from '../auth/tokens.ts';
 import type { Db, Tx } from '../db/db.ts';
 import { signInPreflight, identifierColumn } from '../services/rateLimit.ts';
@@ -18,28 +19,38 @@ import { ApiError } from './errors.ts';
 import { arrayQueryParams, routeSchema } from './schemas.ts';
 import type { AnyHandler, AuditNote, Member, PlatformStaff, Services } from './types.ts';
 
-/** Per-IP requests a minute on the unauthenticated POST routes. */
-const UNAUTH_MAX_PER_MINUTE = 120;
+/** The one route that takes a file, and so the only one that may read a form (app.ts). */
+export const UPLOAD_ROUTE = 'POST /v1/files';
+
+/** Per-IP requests a minute. */
+export interface RouteLimits {
+  /** The unauthenticated POST routes. */
+  unauthenticated?: number;
+  /** Photo uploads: each holds up to 15 MB in memory while it is read. */
+  uploads?: number;
+}
 
 export function registerRoutes(
   app: FastifyInstance,
   db: Db,
   services: Services,
   handlers: Record<string, AnyHandler>,
-  unauthLimit = UNAUTH_MAX_PER_MINUTE,
+  { unauthenticated = 120, uploads = 30 }: RouteLimits,
+  routes: readonly RouteInfo[],
 ): void {
-  for (const route of ROUTES) {
+  for (const route of routes) {
     const handler = handlers[route.key];
+    // The unauthenticated POSTs (sign-in, refresh) and uploads get a per-IP
+    // limit; the plugin is registered with global: false (app.ts).
+    const perMinute = route.key === UPLOAD_ROUTE ? uploads
+      : route.auth === 'none' && route.method === 'POST' ? unauthenticated : null;
     app.route({
       method: route.method,
       url: route.path,
       schema: routeSchema(route),
       preValidation: splitArrayQuery(route),
-      // The unauthenticated POSTs (sign-in, refresh) get a per-IP limit; the
-      // plugin is registered with global: false (app.ts).
-      ...(route.auth === 'none' && route.method === 'POST' && {
-        config: { rateLimit: { max: unauthLimit, timeWindow: '1 minute' } },
-      }),
+      ...(route.auth !== 'none' && { onRequest: tokenBeforeBody(services.config.jwtSecret) }),
+      ...(perMinute !== null && { config: { rateLimit: { max: perMinute, timeWindow: '1 minute' } } }),
       handler: async (req, reply) => {
         if (!handler) {
           return reply.code(501).send({ error: { code: 'not_implemented', message: `${route.key} is not built yet.` } });
@@ -84,6 +95,20 @@ function bearer(req: FastifyRequest, secret: string): AccessClaims {
   if (!h?.startsWith('Bearer ')) throw new ApiError('unauthenticated', 'No token.');
   return verifyAccessToken(h.slice(7), secret);
 }
+
+/**
+ * Refuses a missing or forged token before the body is read, so a stranger
+ * cannot make the API hold uploads in memory. An expired one is left to
+ * dispatch, after the body: refusing a half-sent photo cuts the connection, and
+ * the app would see a network failure instead of the 401 it renews its token on.
+ */
+const tokenBeforeBody = (secret: string) => async (req: FastifyRequest): Promise<void> => {
+  try {
+    bearer(req, secret);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.code === 'token_expired')) throw e;
+  }
+};
 
 /** What a console session without two-factor may still call, when it is required (/v1/auth/* is not a platform route). */
 const TOTP_SETUP_ROUTES = new Set([

@@ -93,6 +93,32 @@ describe('two-factor sign-in for console staff', () => {
   });
 });
 
+describe('guessing the code to turn it off', () => {
+  it('is stopped after five wrong codes, counted together with sign-in', async () => {
+    await makeStaff('guess@stitchflow.test', 'support');
+    const c = await signedIn('guess@stitchflow.test');
+    // With nothing to turn off there is nothing to guess.
+    for (let i = 0; i < 6; i++) {
+      const off = await c.post('/v1/platform/auth/totp/disable', { code: '000000' });
+      assert.equal(off.body.error.details.fields.totp, 'notEnabled');
+    }
+    const secret = (await c.post('/v1/platform/auth/totp/setup')).body.secret;
+    assert.equal((await c.post('/v1/platform/auth/totp/enable', { code: codeFor(secret, -1) })).status, 204);
+    const wrong = [-1, 0, 1].some((o) => codeFor(secret, o) === '000000') ? '111111' : '000000';
+
+    assert.equal((await login('guess@stitchflow.test', wrong)).body.error.details.reason, 'wrongTotp');
+    for (let i = 0; i < 4; i++) {
+      const res = await c.post('/v1/platform/auth/totp/disable', { code: wrong });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error.details.fields.code, 'wrongTotp');
+    }
+    const right = await c.post('/v1/platform/auth/totp/disable', { code: codeFor(secret) });
+    assert.equal(right.status, 429, 'even the right code waits now');
+    assert.equal((await login('guess@stitchflow.test', codeFor(secret))).status, 429);
+    assert.equal((await c.get('/v1/platform/me')).body.totpEnabled, true);
+  });
+});
+
 describe('required two-factor (REQUIRE_PLATFORM_TOTP)', () => {
   it('lets staff without it reach only setup, and a wrong-code counter stops guessing', async () => {
     const strict = await startHarness({ requirePlatformTotp: true });

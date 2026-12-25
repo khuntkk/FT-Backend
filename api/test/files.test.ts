@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { connect } from 'node:net';
 import { deflateSync } from 'node:zlib';
 import { Client, seedProperty, signInAll, startHarness, type Harness, type SeededProperty } from './helpers.ts';
 import { sniffImage } from '../src/services/files.ts';
+import { signAccessToken, verifyAccessToken } from '../src/auth/tokens.ts';
 
 let h: Harness;
 let p: SeededProperty;
@@ -110,6 +112,51 @@ describe('files', () => {
   });
 });
 
+describe('an upload the API will refuse', () => {
+  const SECRET = 'test-secret-test-secret-test-secret!';
+  let port: number;
+  before(async () => {
+    if (!h.app.server.listening) await h.app.listen({ port: 0, host: '127.0.0.1' });
+    port = (h.app.server.address() as any).port;
+  });
+
+  /** Announces a 14 MB photo, sends its first bytes only, and waits for an answer. */
+  const answerToStart = (path: string, headers: Record<string, string> = {}) => new Promise<string>((resolve) => {
+    const s = connect(port, '127.0.0.1');
+    const done = (answer: string) => { clearTimeout(timer); s.destroy(); resolve(answer); };
+    const timer = setTimeout(() => done('still reading'), 1500);
+    s.on('error', () => done('connection error'));
+    s.on('data', (d) => done(d.toString().split('\r\n')[0]!));
+    s.write([`POST ${path} HTTP/1.1`, 'Host: x', 'Content-Type: multipart/form-data; boundary=b',
+      `Content-Length: ${14 * 1024 * 1024}`, ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`), '',
+      '--b', 'Content-Disposition: form-data; name="file"; filename="x.jpg"', 'Content-Type: image/jpeg', '', 'start of it',
+    ].join('\r\n'));
+  });
+
+  it('is refused before it is read, without a token or with a forged one', async () => {
+    assert.match(await answerToStart('/v1/files'), / 401 /);
+    const claims = verifyAccessToken(as.admin.token!, SECRET);
+    const forged = signAccessToken(claims, 'some-other-secret-some-other-secret');
+    assert.match(await answerToStart('/v1/files', { Authorization: `Bearer ${forged}` }), / 401 /);
+  });
+
+  it('is refused before it is read on every route that takes no file', async () => {
+    assert.match(await answerToStart('/v1/auth/login'), / 400 /);
+    assert.match(await answerToStart('/v1/platform/auth/login'), / 400 /);
+    assert.match(await answerToStart('/v1/machines', { Authorization: `Bearer ${as.admin.token}` }), / 400 /);
+    assert.match(await answerToStart('/v1/no-such-route'), / 404 /);
+  });
+
+  it('but is read when signed in, or when the token has only just run out, so the app can renew it', async () => {
+    assert.equal(await answerToStart('/v1/files', { Authorization: `Bearer ${as.admin.token}` }), 'still reading');
+    const claims = verifyAccessToken(as.admin.token!, SECRET);
+    const old = new Client(h.app, signAccessToken(claims, SECRET, Date.now() - 20 * 60 * 1000));
+    const res = await upload(old, { purpose: 'machinePhoto' }, png());
+    assert.equal(res.status, 401);
+    assert.equal(res.body.error.code, 'token_expired');
+  });
+});
+
 describe('live updates', () => {
   it('tells listeners in the property which rows changed, after commit only', async () => {
     const heard: unknown[] = [];
@@ -123,7 +170,7 @@ describe('live updates', () => {
   });
 
   it('streams change notices to GET /v1/events', async () => {
-    const address = await h.app.listen({ port: 0, host: '127.0.0.1' });
+    const address = `http://127.0.0.1:${(h.app.server.address() as any).port}`;
     const ac = new AbortController();
     const res = await fetch(`${address}/v1/events`, {
       headers: { authorization: `Bearer ${as.worker.token}` }, signal: ac.signal,

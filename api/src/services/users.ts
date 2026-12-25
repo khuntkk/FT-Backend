@@ -82,9 +82,7 @@ export async function create(tx: Tx, caller: Caller, input: CreateUserInput): Pr
     const s = await tx.one(`select 1 from staff where id = $1 and deleted_at is null`, [input.staffId]);
     if (!s) throw notFound('No such person.');
   }
-  const user = await findOrCreateUser(tx, input, caller.propertyId);
-  const already = await tx.one(`select 1 from property_members where user_id = $1`, [user.userId]);
-  if (already) throw invalid({ [user.matchedOn]: 'alreadyMember' }, 'That person already has a login here.');
+  const user = await loginForNewMember(tx, input, caller.propertyId);
   const row = await tx.one<{ id: Id }>(
     `insert into property_members (property_id, user_id, role, staff_id, created_by_member_id)
      values ($1, $2, $3, $4, $5) returning id`,
@@ -103,49 +101,63 @@ const USER_CHECKS: Record<string, string> = {
 };
 
 /**
- * The user with this phone, email or username — one login however many
- * units they belong to — or a new one with a temporary password. An
- * existing user keeps their password: temporaryPassword is then "" (as the
- * platform's owner creation does), or anyone who can add users could take
- * over a login from another unit.
+ * The login for someone joining this unit, with a temporary password.
+ *
+ * A login that belongs to another unit is refused. That unit made it and may
+ * know its password, so it could follow the person in here; and answering with
+ * the member would tell this unit another's names, emails and usernames. (Only
+ * the console puts one login in two units, by making it an owner.)
+ *
+ * A login every unit has removed is nobody's, but whoever had it may still
+ * know its password or hold a session: it starts afresh, as a new one would.
  */
-async function findOrCreateUser(tx: Tx, input: CreateUserInput, propertyId: Id) {
+async function loginForNewMember(tx: Tx, input: CreateUserInput, propertyId: Id) {
   const given = IDENTIFIERS.filter((k) => input[k] != null && String(input[k]).trim() !== '');
   if (!given.length) throw invalid({ phone: 'required' }, 'Give a phone, email or username.');
   const value = (k: (typeof IDENTIFIERS)[number]) => (given.includes(k) ? String(input[k]).trim() : null);
-  const found = await tx.rows<{ id: Id; hasPassword: boolean; matchedOn: string }>(
-    `select id, password_hash is not null as "hasPassword",
-            case when phone = $1 then 'phone' when email = $2 then 'email' else 'username' end as "matchedOn"
-     from users where phone = $1 or email = $2 or username = $3`,
-    [value('phone'), value('email'), value('username')],
+  const login = [input.displayName.trim(), value('phone'), value('email'), value('username')];
+  // Locked, so two units adding one free login at once cannot both have it.
+  const found = await tx.rows<{ id: Id; matchedOn: string }>(
+    `select id, case when phone = $1 then 'phone' when email = $2 then 'email' else 'username' end as "matchedOn"
+     from users where phone = $1 or email = $2 or username = $3
+     order by id for update`,
+    login.slice(1),
   );
   if (found.length > 1) {
     throw invalid(Object.fromEntries(given.map((k) => [k, 'differentUsers'])),
       'Those sign-ins belong to different people.');
   }
-  if (found.length === 1) {
-    const { id, hasPassword, matchedOn } = found[0];
-    if (await isPlatformStaff(tx, id)) {
-      throw new ApiError('forbidden', 'That sign-in belongs to StitchFlow staff.', { reason: 'platformStaff' });
-    }
-    // A login with no password yet gets one only if it is this unit's alone.
-    const issue = !hasPassword && (await otherUnits(tx, id, propertyId)) === 0;
-    return { userId: id, matchedOn, temporaryPassword: issue ? await issueTemporaryPassword(tx, id) : '' };
-  }
   const password = temporaryPassword();
-  const created = await insertUser(tx, input.displayName.trim(), value, await hashPassword(password));
-  return { userId: created, temporaryPassword: password, matchedOn: given[0] };
+  if (!found.length) {
+    const row = await saveLogin(tx,
+      `insert into users (display_name, phone, email, username, password_hash, must_change_password)
+       values ($1, $2, $3, $4, $5, true) returning id`, [...login, await hashPassword(password)]);
+    return { userId: row.id, temporaryPassword: password };
+  }
+
+  const { id, matchedOn } = found[0];
+  if (await isPlatformStaff(tx, id)) {
+    throw new ApiError('forbidden', 'That sign-in belongs to StitchFlow staff.', { reason: 'platformStaff' });
+  }
+  if (await tx.one(`select 1 from property_members where user_id = $1`, [id])) {
+    throw invalid({ [matchedOn]: 'alreadyMember' }, 'That person already has a login here.');
+  }
+  if ((await otherUnits(tx, id, propertyId)) > 0) {
+    throw invalid({ [matchedOn]: 'otherUnit' },
+      `That ${matchedOn} already has a login at another unit. Use a different phone, email or username.`);
+  }
+  await saveLogin(tx,
+    `update users set display_name = $1, phone = $2, email = $3, username = $4, password_hash = $5,
+                      must_change_password = true
+     where id = $6 returning id`, [...login, await hashPassword(password), id]);
+  await revokeUserSessions(tx, id, 'passwordReset');
+  return { userId: id, temporaryPassword: password };
 }
 
-async function insertUser(tx: Tx, displayName: string, value: (k: 'phone' | 'email' | 'username') => string | null,
-  hash: string): Promise<Id> {
+/** Writes a users row, naming the field whose check it breaks. */
+async function saveLogin(tx: Tx, sql: string, params: unknown[]): Promise<{ id: Id }> {
   try {
-    const row = await tx.one<{ id: Id }>(
-      `insert into users (display_name, phone, email, username, password_hash, must_change_password)
-       values ($1, $2, $3, $4, $5, true) returning id`,
-      [displayName, value('phone'), value('email'), value('username'), hash],
-    );
-    return row!.id;
+    return (await tx.one<{ id: Id }>(sql, params))!;
   } catch (e) {
     const field = USER_CHECKS[(e as { constraint?: string }).constraint ?? ''];
     if (field) throw invalid({ [field]: 'pattern' }, `That ${field} is not valid.`);
@@ -165,9 +177,9 @@ async function otherUnits(tx: Tx, userId: Id, propertyId: Id): Promise<number> {
 
 /**
  * A login is one person across every unit, so a unit may only set the
- * password of a login that is its alone. Otherwise anyone who can add users
- * could add another unit's owner (or our own staff) by phone and reset their
- * password. Shared logins are reset by StitchFlow support.
+ * password of a login that is its alone: someone the console made an owner
+ * elsewhere may still be a member here, and resetting their password would
+ * open that unit too. Shared logins are reset by StitchFlow support.
  */
 async function assertOwnLogin(tx: Tx, userId: Id, propertyId: Id): Promise<void> {
   if (await isPlatformStaff(tx, userId) || (await otherUnits(tx, userId, propertyId)) > 0) {

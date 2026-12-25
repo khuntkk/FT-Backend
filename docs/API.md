@@ -60,7 +60,7 @@ action is super admin only whatever the module level.
 | 409 | `slab_ladder_invalid` | `details.problems`: `SlabProblem`s. |
 | 409 | `grant_exceeds_granter` | Giving a sub user more than the granter has, or more than the role's ceiling. |
 | 413 | `file_too_large` | Over 15 MB. |
-| 429 | `rate_limited` | Sign-in attempts, mostly. |
+| 429 | `rate_limited` | Too many wrong passwords or codes, or too many sign-ins or photo uploads from one address; `details.retryAfter` seconds. |
 | 503 | `internal` | The database timed out (statement or lock timeout); `details.retryAfter` seconds. Safe to retry. |
 
 ---
@@ -83,7 +83,7 @@ token stops working. The apps keep the refresh token in the platform keystore
 | POST | `/auth/select-property` | `{ memberId }` → new token pair bound to that membership. Also the property switcher. |
 | POST | `/auth/refresh` | `{ refreshToken }` → new pair. |
 | POST | `/auth/logout` | `{ refreshToken }` → 204. Revokes that session. `?everywhere=true` revokes all the user's sessions. |
-| POST | `/auth/change-password` | `{ current, next }` → 204. `next` ≥ 8 chars and not the demo password (`AuthFailure.tooShort` / `demoPassword`). Clears `mustChangePassword`. |
+| POST | `/auth/change-password` | `{ current, next }` → 204. `next` ≥ 8 chars and not the demo password (`AuthFailure.tooShort` / `demoPassword`). Clears `mustChangePassword`. Ten wrong `current` passwords per user per 15 min, then `429`. |
 | GET | `/me` | → `{ user, member, property, settings, modules: [{ module, level }] }` — `modules` straight from `vw_member_access`. The apps gate every screen on this list instead of the three getters they use today. |
 
 `Membership` = `{ memberId, propertyId, propertyCode, propertyName, role, isOwner, status }` (`fn_user_memberships`).
@@ -209,7 +209,7 @@ Purging items past seven days is a **scheduled job** (daily), not an endpoint an
 | | | | |
 | --- | --- | --- | --- |
 | GET | `/users` | `users.view` | Members with role, status, `isOwner`, `staffId`, module levels and the login (`username`, `phone`, `email`, any of them null), so an app can switch to a member without asking which phone they use. Never a password hash. |
-| POST | `/users` | `users.create` | `{ displayName, phone?, email?, username?, role, modules?: { module: level }, staffId? }` → the member and a **temporary password, shown once**. `fn_member_can_create` for the role; `fn_can_grant` for each module (`409 grant_exceeds_granter`). An existing user (same phone) is added as a member instead of created twice. |
+| POST | `/users` | `users.create` | `{ displayName, phone?, email?, username?, role, modules?: { module: level }, staffId? }` → the member and a **temporary password, shown once**. `fn_member_can_create` for the role; `fn_can_grant` for each module (`409 grant_exceeds_granter`). Refused with `400` and the field named: `alreadyMember` (they sign in here already), `otherUnit` (the login belongs to another unit, whose name and people are not told). A login every unit has removed is reused as if new: only the name and sign-ins given here, a new password, no sessions. |
 | PATCH | `/users/:memberId/access` | `users.update_access` | `{ modules }`. Only members the caller may manage. |
 | POST | `/users/:memberId/reset-password` | `users.reset_password` | → a temporary password, shown once. Sets `mustChangePassword`. |
 | POST | `/users/:memberId/disable` · `/enable` | `users.disable` | Revokes their sessions on disable. The owner cannot be disabled here. |
@@ -220,7 +220,7 @@ Purging items past seven days is a **scheduled job** (daily), not an endpoint an
 ### Files
 | | | | |
 | --- | --- | --- | --- |
-| POST | `/files` | the action of whatever the file is for (`machines.update`, `staff.update`, `production.record`) | `multipart/form-data`: `purpose` (`machinePhoto`/`staffPhoto`/`slipPhoto`), `file`. JPEG/PNG/WebP ≤ 15 MB. → `{ id, url, width, height }`. |
+| POST | `/files` | the action of whatever the file is for (`machines.update`, `staff.update`, `production.record`) | `multipart/form-data`: `purpose` (`machinePhoto`/`staffPhoto`/`slipPhoto`), `file`. JPEG/PNG/WebP ≤ 15 MB. A missing or forged token is refused before the body is read. At most 30 a minute per address, then `429`. No other route accepts a form. → `{ id, url, width, height }`. |
 | GET | `/files/:id` | view on the owning module | `302` to a short-lived signed URL. |
 
 ### Live updates
@@ -242,10 +242,10 @@ reset passwords; everything else needs `admin`.
 | PATCH | `/platform/me` | staff (self) | `{ displayName }` → the same shape. One's own name only; an admin changes an email. |
 | POST | `/platform/auth/totp/setup` | staff (self) | → `{ secret, otpauthUrl }` for an authenticator app (TOTP: SHA-1, 30 s, 6 digits). Not on until enabled. |
 | POST | `/platform/auth/totp/enable` | staff (self) | `{ code }` from the app → 204. Sign-in needs a code from now on. |
-| POST | `/platform/auth/totp/disable` | staff (self) | `{ code }` → 204. |
+| POST | `/platform/auth/totp/disable` | staff (self) | `{ code }` → 204. Wrong codes count together with those at sign-in: 5 per 15 min, then `429`. |
 | DELETE | `/platform/staff/:id/totp` | admin | Turns another staff member's two-factor sign-in off (lost phone). Not one's own. |
 | GET | `/platform/properties?query=&status=` | support | Search by name or code. Each with `machineCount` and `machineLimit`. |
-| POST | `/platform/properties` | admin | `{ code, name, timezone, machineLimit, owner: { displayName, phone, email? } }` → creates the property, its settings, the default shift arrangement, and the owner (a new user, or an existing one by phone) as its main super admin. Returns the owner's temporary password once. |
+| POST | `/platform/properties` | admin | `{ code, name, timezone, machineLimit, owner: { displayName, phone, email? } }` → creates the property, its settings, the default shift arrangement, and the owner (a new user, or an existing one by phone) as its main super admin. Returns the owner's temporary password once. An existing login gets a new one too and is signed out everywhere: a unit may have made it, and would know its password. |
 | GET | `/platform/properties/:id` | support | Details, members, counts, last activity. |
 | PATCH | `/platform/properties/:id` | admin | `{ code, name, timezone, status, machineLimit }`, any of them: suspend or reactivate, recode, or change the machine limit. A taken code is `400` with `fields.code: taken`; everything refers to the id, so a new code moves nothing. Suspending revokes the property's sessions. A limit below the unit's machines removes nothing; it only stops more being added. |
 | POST | `/platform/properties/:id/transfer-ownership` | admin | `{ toMemberId }` — for an owner who has left. |
@@ -256,7 +256,7 @@ reset passwords; everything else needs `admin`.
 | POST | `/platform/users/:id/disable` · `/enable` | admin | Across every property. |
 | DELETE | `/platform/users/:id/sessions` | support | Sign out everywhere. |
 | GET | `/platform/audit?propertyId=&actorUserId=&from=&to=&destructive=` | support | Paged. |
-| GET / POST / DELETE | `/platform/staff` | admin | Our own console users, each with `totpEnabled`. |
+| GET / POST / DELETE | `/platform/staff` | admin | Our own console users, each with `totpEnabled`. Adding someone who already has a login replaces its password and signs it out everywhere, as for an owner. |
 | PATCH | `/platform/staff/:id` | admin | `{ displayName, email, role }`, any of them. Not one's own role (`fields.role: self`), so an admin always remains. The new role holds on the next request. |
 
 The console never shows a property's pay figures or slips; support reads

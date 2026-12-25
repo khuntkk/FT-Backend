@@ -15,7 +15,7 @@ import {
 import * as platformTotp from './platformTotp.ts';
 import { getUser } from './shapes.ts';
 import {
-  assertSignInInputSize, identifierColumn, recordSignInFailure, recordSignInSuccess, signInKeys, totpByUser,
+  assertSignInInputSize, identifierColumn, passwordByUser, recordSignInFailure, recordSignInSuccess, signInKeys, totpByUser,
 } from './rateLimit.ts';
 
 const SESSION_DAYS = 7;
@@ -140,10 +140,11 @@ export async function platformLogin(
   const staff = await tx.one<{ role: PlatformRole }>(`select role from platform_staff where user_id = $1`, [userId]);
   if (!staff) throw new ApiError('forbidden', 'Not console staff.');
   // Wrong codes have their own, stricter counter: 5 per 15 minutes per user.
-  totpByUser.assertAllowed(String(userId));
+  // Arriving without one is not a guess.
+  if (input.totpCode) totpByUser.take(userId);
+  else totpByUser.assertAllowed(userId);
   const totp = await platformTotp.checkAtSignIn(tx, userId, input.totpCode);
-  if (totp === 'wrongTotp') totpByUser.recordFailure(String(userId));
-  else if (!totp) totpByUser.reset(String(userId));
+  if (!totp) totpByUser.reset(userId);
   if (totp) {
     throw new ApiError('unauthenticated', totp === 'totpRequired'
       ? 'Enter the code from your authenticator app.' : 'That code does not match.', { reason: totp });
@@ -268,12 +269,14 @@ export const revokeMemberSessions = (tx: Tx, memberId: Id, reason: string) =>
            where member_id = $1 and revoked_at is null`, [memberId, reason]);
 
 export async function changePassword(tx: Tx, userId: Id, sid: string, current: string, next: string): Promise<void> {
+  passwordByUser.take(userId);
   const u = await tx.one<{ password_hash: string | null }>(`select password_hash from users where id = $1`, [userId]);
   if (!(await checkPassword(u?.password_hash ?? null, current))) {
     throw new ApiError('validation_failed', 'The current password is wrong.', {
       reason: 'wrongPassword', fields: { current: 'wrongPassword' },
     });
   }
+  passwordByUser.reset(userId);
   const problem = passwordProblem(next);
   if (problem) {
     throw new ApiError('validation_failed', 'That password cannot be used.', { reason: problem, fields: { next: problem } });

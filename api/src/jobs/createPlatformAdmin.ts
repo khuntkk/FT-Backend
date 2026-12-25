@@ -35,9 +35,7 @@ try {
     return result;
   });
   console.log(`Console admin ${created.staff.displayName} <${created.staff.email}> (user ${created.staff.userId}).`);
-  console.log(created.temporaryPassword
-    ? `Temporary password, shown once: ${created.temporaryPassword}`
-    : 'They already have a password and sign in with it.');
+  console.log(`Temporary password, shown once: ${created.temporaryPassword}`);
 } catch (e) {
   if (!(e instanceof ApiError)) throw e;
   console.error(`${e.message} ${JSON.stringify(e.details ?? {})}`);

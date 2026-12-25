@@ -36,11 +36,16 @@ const fits = (s: string, max: number) => s.trim().length >= 1 && s.trim().length
 /** `%text%` for ilike, with the user's own % and _ taken literally. */
 const contains = (text: string) => `%${text.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 
-/** A new temporary password for a user, who must replace it at the next sign-in. Returns it, for showing once. */
-async function issueTemporaryPassword(tx: Tx, userId: Id): Promise<string> {
+/**
+ * A new temporary password for a user, who must replace it at the next
+ * sign-in; the old one stops working and so do its sessions. Returns it, for
+ * showing once.
+ */
+async function replacePassword(tx: Tx, userId: Id): Promise<string> {
   const password = temporaryPassword();
   await tx.exec(`update users set password_hash = $2, must_change_password = true where id = $1`,
     [userId, await hashPassword(password)]);
+  await revokeUserSessions(tx, userId, 'passwordReset');
   return password;
 }
 
@@ -51,21 +56,20 @@ interface NewUser {
 }
 
 /**
- * The user with this phone (or email), or a new one. A new user, or one
- * invited without a password yet, gets a temporary password. A user who
- * already has a password of their own keeps it — they may be signed in to
- * another unit with it, and replacing it would lock them out there — and
- * temporaryPassword is then "": the contract's field is a plain string, and
- * the console shows "signs in with their existing password" for an empty one.
+ * The user with this phone (or email), or a new one, always with a new
+ * temporary password to hand over.
+ *
+ * An existing login is reset and signed out everywhere. A unit can make a
+ * login for any phone or email and knows its first password, and nothing
+ * proves the person it names ever saw it: keeping that password would let
+ * whoever made the login follow it into the new unit, or into this console.
+ * The console hands the new one to the person it means.
  */
 async function findOrCreateUser(
   tx: Tx, by: 'phone' | 'email', input: NewUser, emailField: string,
 ): Promise<{ userId: Id; temporaryPassword: string }> {
-  const found = await tx.one<{ id: Id; has_password: boolean }>(
-    `select id, password_hash is not null as has_password from users where ${by} = $1`, [input[by]]);
-  if (found) {
-    return { userId: found.id, temporaryPassword: found.has_password ? '' : await issueTemporaryPassword(tx, found.id) };
-  }
+  const found = await tx.one<{ id: Id }>(`select id from users where ${by} = $1`, [input[by]]);
+  if (found) return { userId: found.id, temporaryPassword: await replacePassword(tx, found.id) };
   const password = temporaryPassword();
   const created = await onConstraint(tx.one<{ id: Id }>(
     `insert into users (display_name, phone, email, password_hash, must_change_password)
@@ -301,9 +305,7 @@ export async function resetPassword(tx: Tx, actorRole: PlatformRole, id: Id): Pr
     const staff = await tx.one(`select 1 from platform_staff where user_id = $1`, [id]);
     if (staff) throw new ApiError('forbidden', 'Only a console admin resets console staff.', { platformRole: 'admin' });
   }
-  const password = await issueTemporaryPassword(tx, id);
-  await revokeUserSessions(tx, id, 'passwordReset');
-  return password;
+  return replacePassword(tx, id);
 }
 
 /** Switches a user off or on in every property. Off ends their sessions. Returns before and after. */
@@ -441,7 +443,7 @@ export async function getStaff(tx: Tx, userId: Id): Promise<PlatformStaffMember 
 }
 
 /**
- * Makes a console user: a new user, or the existing one with that email.
+ * Makes a console user: a new user, or the existing one with that email (whose password is replaced).
  * createdBy is null for the first admin, made by the create-platform-admin
  * script because no one can sign in to make them.
  */

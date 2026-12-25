@@ -141,22 +141,36 @@ describe('who creates whom (HANDOVER §6)', () => {
     assert.equal((await add(as.supervisor, 'worker', { staffId })).status, 404);
   });
 
-  it('adds an existing user (same phone) as a member instead of a second login', async () => {
-    const other = await seedProperty(h);
+  it('refuses someone who already signs in here', async () => {
     const phone = '+919812345601';
-    const [{ id: userId }] = await h.sql(`update users set phone = $1 where id = $2 returning id`,
-      [phone, other.members.admin.userId]);
-    const res = await as.superAdmin.post('/v1/users', { displayName: 'Same person', phone, role: 'admin' });
-    assert.equal(res.status, 200);
-    assert.equal(res.body.member.userId, userId);
-    // They keep their own password; nothing is reset under them.
-    assert.equal(res.body.temporaryPassword, '');
-    await signIn(h, other.members.admin.username);
-
+    await h.sql(`update users set phone = $1 where id = $2`, [phone, p.members.viewAdmin.userId]);
     const again = await as.superAdmin.post('/v1/users', { displayName: 'Again', phone, role: 'worker' });
     assert.equal(again.status, 400);
     assert.equal(again.body.error.code, 'validation_failed');
     assert.equal(again.body.error.details.fields.phone, 'alreadyMember');
+    // Also when they own a second unit: it is this one the caller can act on.
+    const other = await seedProperty(h);
+    await h.sql(`insert into property_members (property_id, user_id, role) values ($1, $2, 'admin')`,
+      [other.propertyId, p.members.viewAdmin.userId]);
+    const both = await as.superAdmin.post('/v1/users', { displayName: 'Again', phone, role: 'worker' });
+    assert.equal(both.body.error.details.fields.phone, 'alreadyMember');
+    await signIn(h, p.members.viewAdmin.username);
+  });
+
+  it('takes back someone it removed, with a new password', async () => {
+    const m = await newMember('worker');
+    assert.equal((await as.superAdmin.del(`/v1/users/${m.member.id}`)).status, 204);
+    const back = await as.superAdmin.post('/v1/users', { displayName: 'Back Again', username: m.username, role: 'supervisor' });
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    assert.equal(back.body.member.userId, m.member.userId, 'the same login, so their history stays theirs');
+    assert.equal(back.body.member.displayName, 'Back Again');
+    await assert.rejects(signIn(h, m.username, m.password), /wrongPassword/);
+    await signIn(h, m.username, back.body.temporaryPassword);
+    const bad = await as.superAdmin.del(`/v1/users/${back.body.member.id}`);
+    assert.equal(bad.status, 204);
+    const pattern = await as.superAdmin.post('/v1/users', { displayName: 'X', username: m.username, phone: '98123', role: 'worker' });
+    assert.equal(pattern.status, 400);
+    assert.equal(pattern.body.error.details.fields.phone, 'pattern');
   });
 
   it('wants a sign-in, and a valid one', async () => {
